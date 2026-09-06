@@ -162,7 +162,15 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
 
   // Counters
   val counters = Module(new CounterController(outer.config.num_counter, outer.xLen))
-  io.resp <> counters.io.out  // Counter access command will be committed immediately
+  // riskybird: arbitrate the single RoCC response port between counter reads
+  // and the non-draining status-poll op (STATUS_OP). Both commit immediately.
+  val status_resp = Wire(Decoupled(chiselTypeOf(counters.io.out.bits)))
+  status_resp.valid := false.B
+  status_resp.bits := DontCare
+  val status_resp_arb = Module(new Arbiter(chiselTypeOf(counters.io.out.bits), 2))
+  status_resp_arb.io.in(0) <> counters.io.out  // counter access command
+  status_resp_arb.io.in(1) <> status_resp      // status poll
+  io.resp <> status_resp_arb.io.out
   counters.io.event_io.external_values(0) := 0.U
   counters.io.event_io.event_signal(0) := false.B
   counters.io.in.valid := false.B
@@ -476,6 +484,7 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
 
     val is_flush = risc_funct === FLUSH_CMD
     val is_counter_op = risc_funct === COUNTER_OP
+    val is_status_op = risc_funct === STATUS_OP
     val is_clock_gate_en = risc_funct === CLKGATE_EN
 
     /*
@@ -498,6 +507,23 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
       counters.io.in.valid := unrolled_cmd.valid
       unrolled_cmd.ready := counters.io.in.ready
       counters.io.in.bits := unrolled_cmd.bits.cmd
+    }
+
+    .elsewhen (is_status_op) {
+      // riskybird: non-draining read of the outstanding-work signal the
+      // RISC-V `fence` drains on (io.busy minus the transient input-pipeline
+      // valids, so a poll never reports itself busy). Committed immediately.
+      val gemmini_work_outstanding = loop_conv_unroller_busy || loop_matmul_unroller_busy ||
+                                     reservation_station.io.busy || spad.module.io.busy
+      status_resp.valid := unrolled_cmd.valid
+      status_resp.bits.rd := unrolled_cmd.bits.cmd.inst.rd
+      status_resp.bits.data := Cat(
+        0.U((xLen - 4).W),
+        loop_conv_unroller_busy || loop_matmul_unroller_busy, // bit3: loop unrollers
+        spad.module.io.busy,                                  // bit2: scratchpad/DMA (mvin+mvout)
+        reservation_station.io.busy,                          // bit1: reservation station
+        gemmini_work_outstanding)                             // bit0: overall busy (== fence drains)
+      unrolled_cmd.ready := status_resp.ready
     }
 
     .elsewhen (is_clock_gate_en) {

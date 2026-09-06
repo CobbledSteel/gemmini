@@ -58,6 +58,7 @@ object GemminiISA {
   val COMPUTE_CISC = 17.U(7.W)
 
   val COUNTER_OP   = 126.U(7.W)
+  val STATUS_OP    = 125.U(7.W) // riskybird: non-draining busy-line status poll
 
   //==========================================================================
   // dataflow configuration
