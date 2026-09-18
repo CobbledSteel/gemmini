@@ -267,7 +267,13 @@ class GemminiModule[T <: Data: Arithmetic, U <: Data, V <: Data]
     has_training_convs, has_max_pool, has_first_layer_optimizations, has_dw_convs) }
   else (raw_cmd, false.B)
 
-  val (loop_cmd, loop_matmul_unroller_busy, loop_completed) = withClock (gated_clock) { LoopMatmul(if (has_loop_conv) conv_cmd else raw_cmd, reservation_station.io.matmul_ld_completed, reservation_station.io.matmul_st_completed, reservation_station.io.matmul_ex_completed,
+  val pre_loop_cmd = if (has_loop_conv) conv_cmd else raw_cmd
+  val (loop_cmd, loop_matmul_unroller_busy, loop_completed) = if (!has_loop_matmul) {
+    // LoopMatmul stripped: the ISA-level loop_ws/loop_conv unrollers are gone, so
+    // tiling must be done in software (ModelBlaster's gemmini kernels already emit
+    // explicit mvin/preload/compute/mvout sequences for the non-loop path).
+    (pre_loop_cmd, false.B, VecInit(false.B, false.B))
+  } else withClock (gated_clock) { LoopMatmul(pre_loop_cmd, reservation_station.io.matmul_ld_completed, reservation_station.io.matmul_st_completed, reservation_station.io.matmul_ex_completed,
     meshRows*tileRows, coreMaxAddrBits, reservation_station_entries, max_lds, max_exs, max_sts, sp_banks * sp_bank_entries, acc_banks * acc_bank_entries,
     inputType.getWidth, accType.getWidth, dma_maxbytes, new MvinRs2(mvin_rows_bits, mvin_cols_bits, local_addr_t),
     new PreloadRs(mvin_rows_bits, mvin_cols_bits, local_addr_t), new PreloadRs(mvout_rows_bits, mvout_cols_bits, local_addr_t),
